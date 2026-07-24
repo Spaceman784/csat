@@ -84,16 +84,19 @@ async def favicon():
     return JSONResponse(content={}, status_code=204)
 
 
-@app.post("/webhook/exotel")
+@app.api_route("/webhook/exotel", methods=["GET", "POST"])
 async def exotel_webhook(request: Request):
     """
     Exotel calls this endpoint when a call disconnects.
     Configure this URL in your Exotel app's 'Status Callback' field.
+    Exotel sends this as a GET with query params (not a POST body).
     """
-    form = await request.form()
-    data = dict(form)
+    if request.method == "POST":
+        data = dict(await request.form())
+    else:
+        data = dict(request.query_params)
 
-    call_status   = data.get("Status", "")
+    call_status   = data.get("DialCallStatus") or data.get("CallType") or data.get("Status", "")
     call_sid      = data.get("CallSid", "")
     direction     = data.get("Direction", "inbound")
     agent_email   = data.get("AgentEmail", "")
@@ -103,28 +106,37 @@ async def exotel_webhook(request: Request):
     if not agent_email and "@" in data.get("CustomField", ""):
         agent_email = data.get("CustomField")
 
-    customer_num  = data.get("From", "") if "inbound" in direction.lower() else data.get("To", "")
+    customer_num  = data.get("From", "") if direction.lower() in ("inbound", "incoming") else data.get("To", "")
     customer_name = data.get("CustomerName", customer_num)  # fallback to number if no name
 
-    # Only trigger CSAT on completed calls
+    try:
+        call_duration = int(data.get("DialCallDuration") or data.get("Legs[0][OnCallDuration]") or 0)
+    except ValueError:
+        call_duration = 0
+
+    # Only trigger CSAT when the call flow finished AND the agent actually spoke to the customer
     if call_status.lower() not in ("completed", "disconnected"):
         return JSONResponse({"status": "skipped", "reason": "call not completed"})
+    if call_duration <= 0:
+        return JSONResponse({"status": "skipped", "reason": "no agent talk-time (unanswered/failed call)"})
 
     if not agent_email and not agent_phone:
         return JSONResponse({"status": "skipped", "reason": "missing AgentEmail and DialWhomNumber"})
 
-    # Fallback to phone if email isn't present
-    if not agent_email:
-        agent_email = agent_phone
-
-    # Lookup agent name from Supabase agents table (or use email prefix as fallback)
-    agent_name = agent_email.split("@")[0].replace(".", " ").title()
+    # Look up the agent by phone (DialWhomNumber) first, since that's what Exotel actually
+    # sends on this webhook. Email stays the unique key in the agents table; phone is just
+    # a lookup column, since numbers can be reassigned but email is permanent per agent.
+    agent_name = agent_phone or agent_email
     try:
-        result = supabase.table("agents").select("name").eq("email", agent_email).single().execute()
+        if agent_phone:
+            result = supabase.table("agents").select("name,email").eq("phone", agent_phone).single().execute()
+        else:
+            result = supabase.table("agents").select("name,email").eq("email", agent_email).single().execute()
         if result.data:
             agent_name = result.data["name"]
+            agent_email = result.data.get("email") or agent_email
     except Exception:
-        pass  # fallback to email prefix
+        pass  # fallback to raw phone/email if no matching agent row
 
     # Create unique token for this rating session
     token = str(uuid.uuid4())
