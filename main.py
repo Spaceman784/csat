@@ -34,7 +34,9 @@ EXOTEL_DLT_TEMPLATE_ID = os.getenv("EXOTEL_DLT_TEMPLATE_ID", "177717848128912617
 # Sender ID/header the DLT template is registered under (e.g. "NAPCHF").
 # Falls back to the plain virtual number if not set, for backward compatibility.
 EXOTEL_SENDER_ID      = os.getenv("EXOTEL_SENDER_ID", EXOTEL_VIRTUAL_NUMBER)
-APP_URL               = os.getenv("APP_URL", "http://localhost:8000")
+APP_URL               = os.getenv("APP_URL", "http://localhost:8000").rstrip("/")
+if not APP_URL.startswith(("http://", "https://")):
+    APP_URL = f"https://{APP_URL}"
 
 
 # =============================================================================
