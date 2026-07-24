@@ -24,9 +24,7 @@ cp .env.example .env
 uvicorn main:app --reload --port 8000
 ```
 
-### 5. Expose locally for testing (ngrok)
 ```bash
-ngrok http 8000
 # Copy the https URL → paste into .env as APP_URL
 ```
 

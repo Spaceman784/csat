@@ -97,6 +97,12 @@ async def exotel_webhook(request: Request):
     call_sid      = data.get("CallSid", "")
     direction     = data.get("Direction", "inbound")
     agent_email   = data.get("AgentEmail", "")
+    agent_phone   = data.get("DialWhomNumber", "")
+    
+    # Exotel usually passes custom fields in 'CustomField' if triggered via API
+    if not agent_email and "@" in data.get("CustomField", ""):
+        agent_email = data.get("CustomField")
+
     customer_num  = data.get("From", "") if "inbound" in direction.lower() else data.get("To", "")
     customer_name = data.get("CustomerName", customer_num)  # fallback to number if no name
 
@@ -104,8 +110,12 @@ async def exotel_webhook(request: Request):
     if call_status.lower() not in ("completed", "disconnected"):
         return JSONResponse({"status": "skipped", "reason": "call not completed"})
 
-    if not agent_email or not customer_num:
-        return JSONResponse({"status": "skipped", "reason": "missing agent_email or customer_number"})
+    if not agent_email and not agent_phone:
+        return JSONResponse({"status": "skipped", "reason": "missing AgentEmail and DialWhomNumber"})
+
+    # Fallback to phone if email isn't present
+    if not agent_email:
+        agent_email = agent_phone
 
     # Lookup agent name from Supabase agents table (or use email prefix as fallback)
     agent_name = agent_email.split("@")[0].replace(".", " ").title()
