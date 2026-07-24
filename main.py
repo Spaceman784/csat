@@ -1,0 +1,214 @@
+from fastapi import FastAPI, Request, Form, HTTPException
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.templating import Jinja2Templates
+import httpx
+import logging
+import os
+import uuid
+from datetime import datetime
+# pyrefly: ignore [missing-import]
+from supabase import create_client, Client
+from dotenv import load_dotenv
+
+load_dotenv()
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("csat")
+
+app = FastAPI(title="Nap Chief CSAT")
+templates = Jinja2Templates(directory="templates")
+
+# --- Clients ---
+supabase: Client = create_client(
+    os.getenv("SUPABASE_URL"),
+    os.getenv("SUPABASE_SERVICE_KEY")
+)
+
+EXOTEL_ACCOUNT_SID    = os.getenv("EXOTEL_ACCOUNT_SID")
+EXOTEL_API_KEY        = os.getenv("EXOTEL_API_KEY")
+EXOTEL_API_TOKEN      = os.getenv("EXOTEL_API_TOKEN")
+EXOTEL_VIRTUAL_NUMBER = os.getenv("EXOTEL_VIRTUAL_NUMBER")
+EXOTEL_SUBDOMAIN      = os.getenv("EXOTEL_SUBDOMAIN", "api.exotel.com")
+EXOTEL_DLT_ENTITY_ID  = os.getenv("EXOTEL_DLT_ENTITY_ID")
+EXOTEL_DLT_TEMPLATE_ID = os.getenv("EXOTEL_DLT_TEMPLATE_ID", "1777178481289126179")
+# Sender ID/header the DLT template is registered under (e.g. "NAPCHF").
+# Falls back to the plain virtual number if not set, for backward compatibility.
+EXOTEL_SENDER_ID      = os.getenv("EXOTEL_SENDER_ID", EXOTEL_VIRTUAL_NUMBER)
+APP_URL               = os.getenv("APP_URL", "http://localhost:8000")
+
+
+# =============================================================================
+# HELPERS
+# =============================================================================
+
+def send_csat_sms(customer_number: str, agent_name: str, token: str):
+    """Send CSAT SMS to customer via Exotel. Body must match the DLT-approved template text exactly."""
+    rate_url = f"{APP_URL}/rate/{token}"
+    body = (
+        f"Hi Chief, We hope our CS Executive {agent_name} was able to assist you and resolve your query. "
+        f"We'd love to hear your honest feedback. Please rate your experience between 1–5 and share your feedback here: {rate_url}. Your feedback helps us improve. Team Nap Chief."
+    )
+    url = f"https://{EXOTEL_SUBDOMAIN}/v1/Accounts/{EXOTEL_ACCOUNT_SID}/Sms/send.json"
+    data = {
+        "From": EXOTEL_SENDER_ID,
+        "To": customer_number,
+        "Body": body,
+    }
+    if EXOTEL_DLT_ENTITY_ID:
+        data["DltEntityId"] = EXOTEL_DLT_ENTITY_ID
+    if EXOTEL_DLT_TEMPLATE_ID:
+        data["DltTemplateId"] = EXOTEL_DLT_TEMPLATE_ID
+    resp = httpx.post(
+        url,
+        auth=(EXOTEL_API_KEY, EXOTEL_API_TOKEN),
+        data=data,
+        timeout=10,
+    )
+    if resp.is_error:
+        logger.error("Exotel SMS API error %s: %s", resp.status_code, resp.text)
+    resp.raise_for_status()
+    return resp.json()
+
+
+# =============================================================================
+# ROUTES
+# =============================================================================
+
+@app.get("/", response_class=HTMLResponse)
+async def root():
+    return "<h2>Nap Chief CSAT API is running.</h2>"
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon():
+    return JSONResponse(content={}, status_code=204)
+
+
+@app.post("/webhook/exotel")
+async def exotel_webhook(request: Request):
+    """
+    Exotel calls this endpoint when a call disconnects.
+    Configure this URL in your Exotel app's 'Status Callback' field.
+    """
+    form = await request.form()
+    data = dict(form)
+
+    call_status   = data.get("Status", "")
+    call_sid      = data.get("CallSid", "")
+    direction     = data.get("Direction", "inbound")
+    agent_email   = data.get("AgentEmail", "")
+    customer_num  = data.get("From", "") if "inbound" in direction.lower() else data.get("To", "")
+    customer_name = data.get("CustomerName", customer_num)  # fallback to number if no name
+
+    # Only trigger CSAT on completed calls
+    if call_status.lower() not in ("completed", "disconnected"):
+        return JSONResponse({"status": "skipped", "reason": "call not completed"})
+
+    if not agent_email or not customer_num:
+        return JSONResponse({"status": "skipped", "reason": "missing agent_email or customer_number"})
+
+    # Lookup agent name from Supabase agents table (or use email prefix as fallback)
+    agent_name = agent_email.split("@")[0].replace(".", " ").title()
+    try:
+        result = supabase.table("agents").select("name").eq("email", agent_email).single().execute()
+        if result.data:
+            agent_name = result.data["name"]
+    except Exception:
+        pass  # fallback to email prefix
+
+    # Create unique token for this rating session
+    token = str(uuid.uuid4())
+
+    # Store pending CSAT record
+    try:
+        supabase.table("csat_responses").insert({
+            "token": token,
+            "call_sid": call_sid,
+            "customer_number": customer_num,
+            "customer_name": customer_name,
+            "agent_name": agent_name,
+            "agent_email": agent_email,
+            "call_type": direction,
+            "rating": None,
+            "created_at": datetime.utcnow().isoformat(),
+            "rated_at": None,
+        }).execute()
+    except Exception as e:
+        logger.exception("Failed to insert csat_responses row")
+        return JSONResponse({"status": "db_insert_failed", "error": str(e)}, status_code=500)
+
+    # Send SMS
+    try:
+        send_csat_sms(customer_num, agent_name, token)
+    except Exception as e:
+        logger.exception("Failed to send CSAT SMS")
+        return JSONResponse({"status": "sms_failed", "error": str(e), "token": token, "rate_url": f"{APP_URL}/rate/{token}"}, status_code=500)
+
+    return JSONResponse({"status": "ok", "token": token})
+
+
+@app.get("/rate/{token}", response_class=HTMLResponse)
+async def rating_page(request: Request, token: str):
+    """Customer-facing rating page."""
+    result = supabase.table("csat_responses").select("*").eq("token", token).single().execute()
+    if not result.data:
+        raise HTTPException(status_code=404, detail="Invalid or expired link.")
+    record = result.data
+    if record.get("rating") is not None:
+        return templates.TemplateResponse("already_rated.html", {"request": request, "record": record})
+    return templates.TemplateResponse("rate.html", {"request": request, "record": record, "token": token})
+
+
+@app.post("/rate/{token}", response_class=HTMLResponse)
+async def submit_rating(request: Request, token: str, rating: int = Form(...), comment: str = Form("")):
+    """Save the customer's rating and optional comment."""
+    if rating not in range(1, 6):
+        raise HTTPException(status_code=400, detail="Rating must be between 1 and 5.")
+
+    result = supabase.table("csat_responses").select("rating").eq("token", token).single().execute()
+    if not result.data:
+        raise HTTPException(status_code=404, detail="Invalid token.")
+    if result.data.get("rating") is not None:
+        raise HTTPException(status_code=400, detail="Already rated.")
+
+    supabase.table("csat_responses").update({
+        "rating": rating,
+        "comment": comment.strip() or None,
+        "rated_at": datetime.utcnow().isoformat(),
+    }).eq("token", token).execute()
+
+    return templates.TemplateResponse("thank_you.html", {"request": request, "rating": rating})
+
+
+@app.get("/dashboard", response_class=HTMLResponse)
+async def dashboard(request: Request):
+    """Admin dashboard showing all CSAT responses."""
+    result = supabase.table("csat_responses").select("*").order("created_at", desc=True).limit(200).execute()
+    records = result.data or []
+
+    # Per-agent stats
+    agent_stats = {}
+    for r in records:
+        email = r.get("agent_email", "unknown")
+        if email not in agent_stats:
+            agent_stats[email] = {"name": r.get("agent_name", email), "total": 0, "rated": 0, "sum": 0}
+        agent_stats[email]["total"] += 1
+        if r.get("rating"):
+            agent_stats[email]["rated"] += 1
+            agent_stats[email]["sum"] += r["rating"]
+
+    for s in agent_stats.values():
+        s["avg"] = round(s["sum"] / s["rated"], 2) if s["rated"] else None
+
+    return templates.TemplateResponse("dashboard.html", {
+        "request": request,
+        "records": records,
+        "agent_stats": list(agent_stats.values()),
+    })
+
+
+@app.get("/api/responses")
+async def api_responses():
+    """JSON endpoint for all CSAT responses."""
+    result = supabase.table("csat_responses").select("*").order("created_at", desc=True).execute()
+    return result.data

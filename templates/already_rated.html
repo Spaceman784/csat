@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Already Rated — Nap Chief</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #f5f5f5;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    .card {
+      background: #fff;
+      border-radius: 16px;
+      padding: 48px 28px;
+      max-width: 420px;
+      width: 100%;
+      box-shadow: 0 4px 24px rgba(0,0,0,0.10);
+      text-align: center;
+    }
+    .emoji { font-size: 56px; margin-bottom: 16px; }
+    .logo { font-size: 22px; font-weight: 700; color: #111; margin-bottom: 8px; }
+    h2 { font-size: 20px; color: #111; margin-bottom: 10px; }
+    p { font-size: 15px; color: #555; line-height: 1.6; }
+    .footer { margin-top: 28px; font-size: 12px; color: #bbb; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="logo">Nap Chief</div>
+    <div class="emoji">✅</div>
+    <h2>You've already submitted your rating.</h2>
+    <p>Thank you! Your feedback for <strong>{{ record.agent_name }}</strong> has already been recorded.</p>
+    <div class="footer">Team Nap Chief</div>
+  </div>
+</body>
+</html>

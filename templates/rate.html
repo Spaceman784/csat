@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Rate Your Experience — Nap Chief</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #f0f2f5;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    .card {
+      background: #fff;
+      border-radius: 18px;
+      padding: 36px 28px 32px;
+      max-width: 400px;
+      width: 100%;
+      box-shadow: 0 6px 32px rgba(0,0,0,0.10);
+      text-align: center;
+    }
+    .logo {
+      font-size: 20px;
+      font-weight: 800;
+      letter-spacing: -0.01em;
+      color: #111;
+      margin-bottom: 20px;
+    }
+    .divider {
+      width: 40px;
+      height: 3px;
+      background: #4caf50;
+      border-radius: 2px;
+      margin: 0 auto 22px;
+    }
+    .greeting {
+      font-size: 22px;
+      font-weight: 700;
+      color: #111;
+      margin-bottom: 10px;
+    }
+    .agent-msg {
+      font-size: 14px;
+      color: #666;
+      line-height: 1.75;
+      margin-bottom: 28px;
+      padding: 0 4px;
+    }
+    .agent-msg strong { color: #111; font-weight: 600; }
+
+    /* Stars */
+    .stars-row {
+      display: flex;
+      justify-content: center;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .star {
+      font-size: 46px;
+      cursor: pointer;
+      transition: transform 0.12s;
+      line-height: 1;
+      color: #ddd;
+    }
+    .star:hover { transform: scale(1.15); }
+    .star[data-val="1"] { --active: #e74c3c; }
+    .star[data-val="2"] { --active: #e8603c; }
+    .star[data-val="3"] { --active: #f0a500; }
+    .star[data-val="4"] { --active: #8bc34a; }
+    .star[data-val="5"] { --active: #4caf50; }
+
+    .scale-title {
+      font-size: 18px;
+      font-weight: 700;
+      color: #111;
+      margin-bottom: 6px;
+    }
+    .scale-desc {
+      font-size: 13px;
+      color: #888;
+      line-height: 1.6;
+      margin-bottom: 22px;
+      padding: 0 8px;
+    }
+    .rating-label {
+      font-size: 13px;
+      color: #aaa;
+      height: 18px;
+      margin-bottom: 20px;
+      font-weight: 500;
+    }
+
+    /* Comment box */
+    .comment-box {
+      width: 100%;
+      border: 1px solid #e0e0e0;
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-size: 14px;
+      font-family: inherit;
+      color: #333;
+      resize: vertical;
+      min-height: 90px;
+      outline: none;
+      margin-bottom: 18px;
+      transition: border-color 0.15s;
+    }
+    .comment-box:focus { border-color: #aaa; }
+    .comment-box::placeholder { color: #bbb; }
+
+    /* Submit button */
+    .submit-btn {
+      background: #5cb85c;
+      color: #fff;
+      border: none;
+      border-radius: 30px;
+      padding: 14px 0;
+      font-size: 15px;
+      font-weight: 700;
+      cursor: pointer;
+      width: 100%;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      transition: background 0.15s, opacity 0.15s;
+    }
+    .submit-btn:hover:not(:disabled) { background: #4cae4c; }
+    .submit-btn:disabled { background: #ccc; cursor: default; }
+
+    .footer { margin-top: 18px; font-size: 11px; color: #ccc; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="logo">Nap Chief</div>
+    <div class="divider"></div>
+
+    <div class="greeting">Hi Chief,</div>
+    <p class="agent-msg">
+      We hope <strong>{{ record.agent_name }}</strong>, our Customer Success
+      Representative, was able to assist you and resolve your query.<br><br>
+      Based on your recent conversation, we'd appreciate your feedback.
+    </p>
+
+    <!-- Stars -->
+    <div class="stars-row" id="starRow">
+      <span class="star" data-val="1">★</span>
+      <span class="star" data-val="2">★</span>
+      <span class="star" data-val="3">★</span>
+      <span class="star" data-val="4">★</span>
+      <span class="star" data-val="5">★</span>
+    </div>
+
+    <div class="scale-title">5-Point Scale</div>
+    <div class="scale-desc">
+      Tap a star to rate your experience.<br>
+      1 = Poor &nbsp;·&nbsp; 5 = Excellent
+    </div>
+
+    <div class="rating-label" id="ratingLabel">Tap a star to rate</div>
+
+    <form method="POST" action="/rate/{{ token }}" id="ratingForm">
+      <input type="hidden" name="rating" id="ratingInput" value="" />
+      <textarea
+        name="comment"
+        class="comment-box"
+        placeholder="Leave a comment (optional)…"
+        maxlength="500"
+      ></textarea>
+      <button type="submit" class="submit-btn" id="submitBtn" disabled>
+        SUBMIT
+      </button>
+    </form>
+
+    <div class="footer">Team Nap Chief · Thank you for your time</div>
+  </div>
+
+  <script>
+    const STAR_COLORS = { 1: "#e74c3c", 2: "#e8603c", 3: "#f0a500", 4: "#8bc34a", 5: "#4caf50" };
+    const STAR_LABELS = { 1: "Poor", 2: "Below Average", 3: "Average", 4: "Good", 5: "Excellent" };
+
+    const stars   = document.querySelectorAll(".star");
+    const input   = document.getElementById("ratingInput");
+    const label   = document.getElementById("ratingLabel");
+    const btn     = document.getElementById("submitBtn");
+    let selected  = 0;
+
+    function paint(upTo) {
+      stars.forEach((s, i) => {
+        const val = i + 1;
+        s.style.color = val <= upTo ? STAR_COLORS[upTo] : "#ddd";
+      });
+    }
+
+    stars.forEach((s) => {
+      const val = parseInt(s.dataset.val);
+      s.addEventListener("mouseenter", () => paint(val));
+      s.addEventListener("mouseleave", () => paint(selected));
+      s.addEventListener("click", () => {
+        selected = val;
+        input.value = val;
+        label.textContent = STAR_LABELS[val];
+        label.style.color = STAR_COLORS[val];
+        paint(val);
+        btn.disabled = false;
+        btn.style.background = STAR_COLORS[val];
+      });
+    });
+
+    document.getElementById("ratingForm").addEventListener("submit", e => {
+      if (!input.value) { e.preventDefault(); return; }
+      btn.disabled = true;
+      btn.textContent = "Submitting…";
+    });
+  </script>
+</body>
+</html>
