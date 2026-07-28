@@ -30,7 +30,7 @@ EXOTEL_API_TOKEN      = os.getenv("EXOTEL_API_TOKEN")
 EXOTEL_VIRTUAL_NUMBER = os.getenv("EXOTEL_VIRTUAL_NUMBER")
 EXOTEL_SUBDOMAIN      = os.getenv("EXOTEL_SUBDOMAIN", "api.exotel.com")
 EXOTEL_DLT_ENTITY_ID  = os.getenv("EXOTEL_DLT_ENTITY_ID")
-EXOTEL_DLT_TEMPLATE_ID = os.getenv("EXOTEL_DLT_TEMPLATE_ID", "1777178481289126179")
+EXOTEL_CTA_ID         = os.getenv("EXOTEL_CTA_ID", "1714313750563774001")
 # Sender ID/header the DLT template is registered under (e.g. "NAPCHF").
 # Falls back to the plain virtual number if not set, for backward compatibility.
 EXOTEL_SENDER_ID      = os.getenv("EXOTEL_SENDER_ID", EXOTEL_VIRTUAL_NUMBER)
@@ -58,8 +58,8 @@ def send_csat_sms(customer_number: str, agent_name: str, token: str):
     }
     if EXOTEL_DLT_ENTITY_ID:
         data["DltEntityId"] = EXOTEL_DLT_ENTITY_ID
-    if EXOTEL_DLT_TEMPLATE_ID:
-        data["DltTemplateId"] = EXOTEL_DLT_TEMPLATE_ID
+    if EXOTEL_CTA_ID:
+        data["DltTemplateId"] = EXOTEL_CTA_ID
     resp = httpx.post(
         url,
         auth=(EXOTEL_API_KEY, EXOTEL_API_TOKEN),
