@@ -1,5 +1,5 @@
 from fastapi import FastAPI, Request, Form, HTTPException
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
 import httpx
 import logging
@@ -83,7 +83,7 @@ async def root():
 
 @app.get("/favicon.ico", include_in_schema=False)
 async def favicon():
-    return JSONResponse(content={}, status_code=204)
+    return Response(status_code=204)
 
 
 @app.api_route("/webhook/exotel", methods=["GET", "POST"])
