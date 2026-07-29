@@ -59,11 +59,24 @@ def send_csat_sms(customer_number: str, agent_name: str, token: str):
         "From": EXOTEL_SENDER_ID,
         "To": customer_number,
         "Body": body,
+        # Exotel reports final delivery/scrubbing status here, minutes after the send.
+        # The token rides along in the query string so we can match the callback to a row —
+        # Exotel's callback payload shape isn't documented, so we don't rely on its fields.
+        "StatusCallback": f"{APP_URL}/webhook/sms-status?token={token}",
     }
     if EXOTEL_DLT_ENTITY_ID:
         data["DltEntityId"] = EXOTEL_DLT_ENTITY_ID
     if EXOTEL_DLT_TEMPLATE_ID:
         data["DltTemplateId"] = EXOTEL_DLT_TEMPLATE_ID
+
+    # Log what actually goes on the wire — a missing or quote-wrapped DltTemplateId, or a
+    # non-ASCII body (which forces UCS-2 and doubles the segment count), is invisible otherwise.
+    logger.info(
+        "Sending SMS: To=%s From=%r DltEntityId=%r DltTemplateId=%r body_len=%d body_is_ascii=%s",
+        customer_number, EXOTEL_SENDER_ID, EXOTEL_DLT_ENTITY_ID, EXOTEL_DLT_TEMPLATE_ID,
+        len(body), body.isascii(),
+    )
+
     resp = httpx.post(
         url,
         auth=(EXOTEL_API_KEY, EXOTEL_API_TOKEN),
@@ -73,7 +86,14 @@ def send_csat_sms(customer_number: str, agent_name: str, token: str):
     if resp.is_error:
         logger.error("Exotel SMS API error %s: %s", resp.status_code, resp.text)
     resp.raise_for_status()
-    return resp.json()
+
+    result = resp.json()
+    msg = result.get("SMSMessage") or {}
+    logger.info(
+        "Exotel accepted SMS: Sid=%s Status=%s DetailedStatus=%s SmsUnits=%s",
+        msg.get("Sid"), msg.get("Status"), msg.get("DetailedStatus"), msg.get("SmsUnits"),
+    )
+    return result
 
 
 # =============================================================================
@@ -167,12 +187,80 @@ async def exotel_webhook(request: Request):
 
     # Send SMS
     try:
-        send_csat_sms(customer_num, agent_name, token)
+        result = send_csat_sms(customer_num, agent_name, token)
     except Exception as e:
         logger.exception("Failed to send CSAT SMS")
         return JSONResponse({"status": "sms_failed", "error": str(e), "token": token, "rate_url": f"{APP_URL}/rate/{token}"}, status_code=500)
 
-    return JSONResponse({"status": "ok", "token": token})
+    # Record the Exotel message id so the delivery-status callback (and manual lookups)
+    # can be traced back to this row. Non-fatal: the SMS is already away.
+    sms_sid = (result.get("SMSMessage") or {}).get("Sid")
+    if sms_sid:
+        try:
+            supabase.table("csat_responses").update({
+                "sms_sid": sms_sid,
+                "sms_status": (result.get("SMSMessage") or {}).get("Status"),
+            }).eq("token", token).execute()
+        except Exception:
+            logger.warning("Could not store sms_sid %s (is the column missing?)", sms_sid, exc_info=True)
+
+    return JSONResponse({"status": "ok", "token": token, "sms_sid": sms_sid})
+
+
+@app.api_route("/webhook/sms-status", methods=["GET", "POST"])
+async def sms_status_webhook(request: Request):
+    """
+    Delivery-status callback for sent SMS (registered via the StatusCallback param).
+
+    This is where DLT scrubbing failures surface: Exotel returns 200 OK at send time and
+    the operator rejects the message minutes later, so the send path can never see it.
+    Exotel does not document this callback's payload shape or HTTP method, so accept both
+    verbs and log the payload verbatim rather than assuming field names.
+    """
+    if request.method == "POST":
+        try:
+            payload = dict(await request.form())
+        except Exception:
+            payload = {}
+        if not payload:
+            try:
+                payload = await request.json()
+            except Exception:
+                payload = {}
+    else:
+        payload = dict(request.query_params)
+
+    # The whole point of this route: get the real reason into the logs.
+    logger.info("SMS status callback (%s): %s", request.method, payload)
+
+    status          = payload.get("Status") or payload.get("SmsStatus") or ""
+    detailed_status = payload.get("DetailedStatus") or payload.get("DetailedStatusCode") or ""
+    sms_sid         = payload.get("SmsSid") or payload.get("Sid") or ""
+    token           = request.query_params.get("token", "")
+
+    if detailed_status and "FAIL" in str(detailed_status).upper():
+        logger.error(
+            "SMS DELIVERY FAILED: token=%s sid=%s status=%s detailed=%s full_payload=%s",
+            token, sms_sid, status, detailed_status, payload,
+        )
+
+    # Persist whatever we learned, matching on token first (we put it in the callback URL)
+    # and falling back to the Exotel message id. Non-fatal — logging above is the primary goal.
+    if token or sms_sid:
+        try:
+            update = {}
+            if status:
+                update["sms_status"] = str(status)
+            if detailed_status:
+                update["sms_detailed_status"] = str(detailed_status)
+            if update:
+                q = supabase.table("csat_responses").update(update)
+                q = q.eq("token", token) if token else q.eq("sms_sid", sms_sid)
+                q.execute()
+        except Exception:
+            logger.warning("Could not persist SMS status for token=%s sid=%s", token, sms_sid, exc_info=True)
+
+    return JSONResponse({"status": "received"})
 
 
 @app.get("/rate/{token}", response_class=HTMLResponse)
