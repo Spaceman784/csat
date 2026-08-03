@@ -5,6 +5,7 @@ from fastapi.templating import Jinja2Templates
 import httpx
 import logging
 import os
+import re
 import uuid
 from datetime import datetime
 # pyrefly: ignore [missing-import]
@@ -49,13 +50,82 @@ if not APP_URL.startswith(("http://", "https://")):
 # HELPERS
 # =============================================================================
 
-def send_csat_sms(customer_number: str, agent_name: str, token: str):
-    """Send CSAT SMS to customer via Exotel. Body must match the DLT-approved template text exactly."""
+def _last10(num) -> str:
+    """
+    Reduce a phone number to its last 10 digits so the same number compares equal across
+    formats: '+919892702849', '09892702849' and '9892702849' all become '9892702849'.
+    """
+    d = re.sub(r"\D", "", str(num or ""))
+    return d[-10:] if len(d) >= 10 else d
+
+
+def _agent_directory() -> dict:
+    """{last-10-digits: agent row} for every agent. Small table, so read fresh per webhook."""
+    try:
+        rows = supabase.table("agents").select("name,email,phone").execute().data or []
+    except Exception:
+        logger.warning("Could not load agents directory", exc_info=True)
+        return {}
+    return {_last10(r.get("phone")): r for r in rows if _last10(r.get("phone"))}
+
+
+def resolve_parties(data: dict, is_inbound: bool):
+    """
+    Work out which number in the payload is the customer and which is the agent.
+    Returns (customer_number, agent_row_or_None).
+
+    Deliberately does NOT trust field positions. Exotel's status webhook and its Calls API
+    disagree about what From/To mean — on an inbound webhook `To` is the ExoPhone, while the
+    Calls API reports the agent there — and the outbound payload shape is undocumented. What
+    we *can* rely on is that we know our own ExoPhone and our own agents' numbers, so:
+      agent    = the number that matches the agents table
+      customer = the number that is neither the ExoPhone nor a known agent
+    That holds for inbound and outbound alike, whatever the field names turn out to be.
+    """
+    directory = _agent_directory()
+    exophone  = _last10(EXOTEL_VIRTUAL_NUMBER)
+
+    # The agent is whichever party we recognise. DialWhomNumber first (inbound flows dial the
+    # agent), then From (outbound: the agent initiates the call), then the rest.
+    agent_row, agent_num = None, ""
+    for f in ("DialWhomNumber", "From", "CallFrom", "To", "CallTo", "Legs[0][Number]"):
+        n = _last10(data.get(f, ""))
+        if n and n in directory:
+            agent_row, agent_num = directory[n], n
+            break
+
+    # The customer is the first number that is neither our ExoPhone nor the agent we just
+    # identified, searched in the order most likely to hold the customer for this direction.
+    # Note we exclude only *that* agent, not every agent: on an inbound call the caller is the
+    # customer even if their number happens to also be in the agents table (staff calling in).
+    order = (("From", "CallFrom", "To", "CallTo", "DialWhomNumber", "Legs[0][Number]") if is_inbound
+             else ("To", "CallTo", "DialWhomNumber", "Legs[0][Number]", "From", "CallFrom"))
+    customer = ""
+    for f in order:
+        raw = data.get(f, "")
+        n = _last10(raw)
+        if n and n != exophone and n != agent_num:
+            customer = raw
+            break
+
+    return customer, agent_row
+
+
+def build_csat_body(agent_name: str, token: str) -> str:
+    """
+    The exact SMS text. Must match the DLT-approved template character-for-character
+    (only the agent name and the rating URL vary) or the operator rejects it at scrubbing.
+    Kept separate from send_csat_sms so the caller can persist exactly what was sent.
+    """
     rate_url = f"{APP_URL}/rate/{token}"
-    body = (
+    return (
         f"Hi Chief, We hope our CS Executive {agent_name} was able to assist you and resolve your query. "
         f"We'd love to hear your honest feedback. Please rate your experience between 1–5 and share your feedback here: {rate_url}. Your feedback helps us improve. Team Nap Chief."
     )
+
+
+def send_csat_sms(customer_number: str, body: str, token: str):
+    """Send the CSAT SMS via Exotel. `body` comes from build_csat_body()."""
     url = f"https://{EXOTEL_SUBDOMAIN}/v1/Accounts/{EXOTEL_ACCOUNT_SID}/Sms/send.json"
     data = {
         "From": EXOTEL_SENDER_ID,
@@ -124,50 +194,66 @@ async def exotel_webhook(request: Request):
     else:
         data = dict(request.query_params)
 
-    call_status   = data.get("DialCallStatus") or data.get("CallType") or data.get("Status", "")
-    call_sid      = data.get("CallSid", "")
-    direction     = data.get("Direction", "inbound")
-    agent_email   = data.get("AgentEmail", "")
-    agent_phone   = data.get("DialWhomNumber", "")
-    
-    # Exotel usually passes custom fields in 'CustomField' if triggered via API
-    if not agent_email and "@" in data.get("CustomField", ""):
-        agent_email = data.get("CustomField")
+    call_status = data.get("DialCallStatus") or data.get("CallType") or data.get("Status", "")
+    call_sid    = data.get("CallSid", "")
+    direction   = data.get("Direction", "")
+    # Exotel says 'incoming' on the status webhook but 'inbound' on the Calls API; anything
+    # else (outbound-dial, outbound-api, ...) is an outbound call placed by our team.
+    is_inbound  = direction.lower() in ("inbound", "incoming") or not direction
+    call_type   = "inbound" if is_inbound else "outbound"
 
-    customer_num  = data.get("From", "") if direction.lower() in ("inbound", "incoming") else data.get("To", "")
-    customer_name = data.get("CustomerName", customer_num)  # fallback to number if no name
+    logger.info("Webhook: direction=%r -> %s status=%r sid=%s", direction, call_type, call_status, call_sid)
 
-    try:
-        call_duration = int(data.get("DialCallDuration") or data.get("Legs[0][OnCallDuration]") or 0)
-    except ValueError:
-        call_duration = 0
-
-    # Only trigger CSAT when the call flow finished AND the agent actually spoke to the customer
+    # Only trigger CSAT once the call actually finished.
     if call_status.lower() not in ("completed", "disconnected"):
-        return JSONResponse({"status": "skipped", "reason": "call not completed"})
-    if call_duration <= 0:
+        return JSONResponse({"status": "skipped", "reason": f"call not completed (status={call_status!r})"})
+
+    # Talk-time gate. Inbound call flows send DialCallDuration, but an outbound payload may not
+    # carry any duration field at all — so distinguish "explicitly zero" (unanswered, skip) from
+    # "absent" (unknown, fall back to the status check above rather than silently dropping it).
+    call_duration = None
+    for k in ("DialCallDuration", "Legs[0][OnCallDuration]", "ConversationDuration", "Duration"):
+        v = data.get(k)
+        if v not in (None, ""):
+            try:
+                call_duration = int(v)
+                break
+            except ValueError:
+                continue
+    if call_duration is not None and call_duration <= 0:
         return JSONResponse({"status": "skipped", "reason": "no agent talk-time (unanswered/failed call)"})
 
-    if not agent_email and not agent_phone:
-        return JSONResponse({"status": "skipped", "reason": "missing AgentEmail and DialWhomNumber"})
+    customer_num, agent_row = resolve_parties(data, is_inbound)
 
-    # Look up the agent by phone (DialWhomNumber) first, since that's what Exotel actually
-    # sends on this webhook. Email stays the unique key in the agents table; phone is just
-    # a lookup column, since numbers can be reassigned but email is permanent per agent.
-    agent_name = agent_phone or agent_email
-    try:
-        if agent_phone:
-            result = supabase.table("agents").select("name,email").eq("phone", agent_phone).single().execute()
-        else:
-            result = supabase.table("agents").select("name,email").eq("email", agent_email).single().execute()
-        if result.data:
-            agent_name = result.data["name"]
-            agent_email = result.data.get("email") or agent_email
-    except Exception:
-        pass  # fallback to raw phone/email if no matching agent row
+    if not customer_num:
+        logger.error("Could not identify the customer number (%s call). payload=%s", call_type, data)
+        return JSONResponse({"status": "skipped", "reason": "could not identify customer number"}, status_code=200)
+
+    if agent_row is None:
+        # Better to send nothing than an SMS naming a number instead of a person. The payload is
+        # logged so the missing agent can be added to the agents table.
+        logger.error(
+            "No agent matched for %s call — add them to the agents table. "
+            "candidates=%s payload=%s",
+            call_type,
+            {k: data.get(k) for k in ("DialWhomNumber", "From", "To", "CallFrom", "CallTo")},
+            data,
+        )
+        return JSONResponse({"status": "skipped", "reason": "agent not recognised"}, status_code=200)
+
+    agent_name  = agent_row.get("name") or ""
+    agent_email = agent_row.get("email") or data.get("AgentEmail", "")
+    customer_name = data.get("CustomerName") or customer_num
+
+    logger.info("Resolved %s call: customer=%s agent=%s", call_type, customer_num, agent_name)
 
     # Create unique token for this rating session
     token = str(uuid.uuid4())
+
+    # Build the message before inserting, so the row records exactly what we tried to send
+    # even if the send itself fails.
+    sms_body = build_csat_body(agent_name, token)
+    rate_url = f"{APP_URL}/rate/{token}"
 
     # Store pending CSAT record
     try:
@@ -178,7 +264,10 @@ async def exotel_webhook(request: Request):
             "customer_name": customer_name,
             "agent_name": agent_name,
             "agent_email": agent_email,
-            "call_type": direction,
+            "call_type": call_type,   # normalised "inbound"/"outbound" rather than Exotel's raw value
+            "call_direction_raw": direction,   # what Exotel actually sent, e.g. "incoming"/"outbound-dial"
+            "sms_body": sms_body,
+            "rate_url": rate_url,
             "rating": None,
             "created_at": datetime.utcnow().isoformat(),
             "rated_at": None,
@@ -189,24 +278,27 @@ async def exotel_webhook(request: Request):
 
     # Send SMS
     try:
-        result = send_csat_sms(customer_num, agent_name, token)
+        result = send_csat_sms(customer_num, sms_body, token)
     except Exception as e:
         logger.exception("Failed to send CSAT SMS")
-        return JSONResponse({"status": "sms_failed", "error": str(e), "token": token, "rate_url": f"{APP_URL}/rate/{token}"}, status_code=500)
+        return JSONResponse({"status": "sms_failed", "error": str(e), "token": token, "rate_url": rate_url}, status_code=500)
 
-    # Record the Exotel message id so the delivery-status callback (and manual lookups)
-    # can be traced back to this row. Non-fatal: the SMS is already away.
-    sms_sid = (result.get("SMSMessage") or {}).get("Sid")
+    # Record the Exotel message id (shown as "SMS Reference Id" in the Exotel dashboard) so the
+    # delivery-status callback and manual lookups trace back to this row. Non-fatal: SMS is away.
+    msg = result.get("SMSMessage") or {}
+    sms_sid = msg.get("Sid")
     if sms_sid:
         try:
             supabase.table("csat_responses").update({
                 "sms_sid": sms_sid,
-                "sms_status": (result.get("SMSMessage") or {}).get("Status"),
+                "sms_status": msg.get("Status"),
+                "sms_units": msg.get("SmsUnits"),
+                "sms_sent_at": datetime.utcnow().isoformat(),
             }).eq("token", token).execute()
         except Exception:
-            logger.warning("Could not store sms_sid %s (is the column missing?)", sms_sid, exc_info=True)
+            logger.warning("Could not store sms_sid %s (are the columns missing?)", sms_sid, exc_info=True)
 
-    return JSONResponse({"status": "ok", "token": token, "sms_sid": sms_sid})
+    return JSONResponse({"status": "ok", "token": token, "sms_sid": sms_sid, "call_type": call_type})
 
 
 @app.api_route("/webhook/sms-status", methods=["GET", "POST"])
