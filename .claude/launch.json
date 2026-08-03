@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "csat",
+      "runtimeExecutable": "./myenv/bin/uvicorn",
+      "runtimeArgs": ["main:app", "--port", "8011"],
+      "port": 8011
+    }
+  ]
+}
